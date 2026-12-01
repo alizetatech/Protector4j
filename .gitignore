@@ -1,0 +1,25 @@
+# Generated build & distribution outputs
+build/
+dist/
+build-linux/
+dist-linux/
+salida-protegida/
+salida-linux/
+
+# Compiled binaries, archives & generated build secrets
+*.class
+*.jar
+*.p4jx
+*.p4jk
+*.tar
+*.tar.gz
+*.exe
+*.dll
+*.so
+*.lib
+*.exp
+*.obj
+p4j_build_secrets.h
+packer-build-seed.txt
+diag_out.txt
+diag_err.txt
