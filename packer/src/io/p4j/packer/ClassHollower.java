@@ -56,7 +56,8 @@ public final class ClassHollower {
             String internalClassName,
             byte[] hollowClassBytes,
             List<ExtractedMethod> extractedMethods,
-            int autoWrappedCount
+            int autoWrappedCount,
+            List<String> springStereotypes
     ) {
     }
 
@@ -130,9 +131,18 @@ public final class ClassHollower {
             throw new IOException("Failed resolving internal class name from Constant Pool");
         }
 
-        // Skip interfaces
+        // Skip interfaces (while checking for Spring Data Repository interfaces)
         int interfacesCount = Short.toUnsignedInt(buf.getShort());
-        buf.position(buf.position() + interfacesCount * 2);
+        List<String> interfaceNames = new ArrayList<>(interfacesCount);
+        for (int i = 0; i < interfacesCount; i++) {
+            int ifIdx = Short.toUnsignedInt(buf.getShort());
+            if (ifIdx > 0 && ifIdx < classNameCpIndex.length) {
+                String ifName = utf8Pool[classNameCpIndex[ifIdx]];
+                if (ifName != null) {
+                    interfaceNames.add(ifName);
+                }
+            }
+        }
 
         // Skip fields
         int fieldsCount = Short.toUnsignedInt(buf.getShort());
@@ -187,6 +197,7 @@ public final class ClassHollower {
         }
 
         int classAttributesStartInOrig = buf.position();
+        List<String> springStereotypes = detectSpringStereotypes(classBytes, classAttributesStartInOrig, utf8Pool, interfaceNames);
 
         boolean canAutoWrapClass = autoHollowEligible
                 && !classHasExplicitAnnotations
@@ -195,7 +206,7 @@ public final class ClassHollower {
 
         // If neither explicit annotations nor auto-wrap applies, return unmodified class bytes for whole-class AES-GCM
         if (!classHasExplicitAnnotations && !canAutoWrapClass) {
-            return new HollowResult(internalClassName, classBytes, List.of(), 0);
+            return new HollowResult(internalClassName, classBytes, List.of(), 0, springStereotypes);
         }
 
         ConstantPoolAppender cp = new ConstantPoolAppender(origCpCount, utf8Pool);
@@ -358,7 +369,81 @@ public final class ClassHollower {
             ));
         }
 
-        return new HollowResult(internalClassName, finalClassOut.toByteArray(), extracted, autoWrappedCount);
+        return new HollowResult(internalClassName, finalClassOut.toByteArray(), extracted, autoWrappedCount, springStereotypes);
+    }
+
+    private static List<String> detectSpringStereotypes(
+            byte[] classBytes,
+            int classAttrsOffset,
+            String[] utf8Pool,
+            List<String> interfaceNames
+    ) {
+        List<String> result = new ArrayList<>();
+        boolean isComponent = false;
+        boolean isRepository = false;
+        boolean isEntity = false;
+
+        for (String ifName : interfaceNames) {
+            if (ifName.startsWith("org/springframework/data/") && ifName.endsWith("Repository")) {
+                isRepository = true;
+                break;
+            }
+        }
+
+        try {
+            ByteBuffer b = ByteBuffer.wrap(classBytes, classAttrsOffset, classBytes.length - classAttrsOffset);
+            int attrCount = Short.toUnsignedInt(b.getShort());
+            for (int i = 0; i < attrCount; i++) {
+                int nameIdx = Short.toUnsignedInt(b.getShort());
+                int len = b.getInt();
+                String attrName = nameIdx > 0 && nameIdx < utf8Pool.length ? utf8Pool[nameIdx] : null;
+                if ("RuntimeVisibleAnnotations".equals(attrName) && len >= 2) {
+                    byte[] body = new byte[len];
+                    b.get(body);
+                    ByteBuffer ab = ByteBuffer.wrap(body);
+                    int numAnn = Short.toUnsignedInt(ab.getShort());
+                    for (int a = 0; a < numAnn; a++) {
+                        int typeIdx = Short.toUnsignedInt(ab.getShort());
+                        String desc = typeIdx > 0 && typeIdx < utf8Pool.length ? utf8Pool[typeIdx] : null;
+                        if (desc != null) {
+                            if (desc.equals("Lorg/springframework/stereotype/Component;")
+                                    || desc.equals("Lorg/springframework/stereotype/Service;")
+                                    || desc.equals("Lorg/springframework/stereotype/Repository;")
+                                    || desc.equals("Lorg/springframework/stereotype/Controller;")
+                                    || desc.equals("Lorg/springframework/web/bind/annotation/RestController;")
+                                    || desc.equals("Lorg/springframework/context/annotation/Configuration;")
+                                    || desc.equals("Lorg/springframework/boot/autoconfigure/SpringBootApplication;")
+                                    || desc.equals("Lorg/springframework/web/bind/annotation/ControllerAdvice;")
+                                    || desc.equals("Lorg/springframework/web/bind/annotation/RestControllerAdvice;")) {
+                                isComponent = true;
+                            } else if (desc.equals("Lorg/springframework/data/repository/RepositoryDefinition;")) {
+                                isRepository = true;
+                            } else if (desc.equals("Ljakarta/persistence/Entity;")
+                                    || desc.equals("Ljavax/persistence/Entity;")
+                                    || desc.equals("Ljakarta/persistence/Embeddable;")
+                                    || desc.equals("Ljakarta/persistence/MappedSuperclass;")) {
+                                isEntity = true;
+                            }
+                        }
+                        skipElementValuePairs(ab);
+                    }
+                } else {
+                    b.position(b.position() + len);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (isComponent) {
+            result.add("org.springframework.stereotype.Component");
+        }
+        if (isRepository) {
+            result.add("org.springframework.data.repository.Repository");
+        }
+        if (isEntity) {
+            result.add("jakarta.persistence.Entity");
+        }
+        return result;
     }
 
     private static boolean isEligibleForAutoWrap(ParsedMethod pm) {

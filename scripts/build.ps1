@@ -43,7 +43,7 @@ New-Item -ItemType Directory -Path $BuildDir, $DistDir | Out-Null
 
 Write-Host "==> [2/7] Building Stripped Custom Runtime Image via jlink (dist/runtime)..." -ForegroundColor Cyan
 $RuntimeOut = Join-Path $DistDir "runtime"
-$JlinkModules = "java.base,java.desktop,java.smartcardio,java.logging,java.sql,java.xml,java.naming,java.management,java.management.rmi,java.rmi,java.net.http,java.prefs,java.datatransfer,java.scripting,java.security.jgss,java.security.sasl,java.transaction.xa,jdk.unsupported,jdk.crypto.ec,jdk.crypto.mscapi,jdk.zipfs,jdk.charsets,jdk.localedata,jdk.httpserver,jdk.management,jdk.naming.dns,jdk.security.auth"
+$JlinkModules = "java.base,java.desktop,java.instrument,java.compiler,java.smartcardio,java.logging,java.sql,java.xml,java.naming,java.management,java.management.rmi,java.rmi,java.net.http,java.prefs,java.datatransfer,java.scripting,java.security.jgss,java.security.sasl,java.transaction.xa,jdk.unsupported,jdk.crypto.ec,jdk.crypto.mscapi,jdk.zipfs,jdk.charsets,jdk.localedata,jdk.httpserver,jdk.management,jdk.naming.dns,jdk.security.auth"
 & $Jlink --add-modules $JlinkModules --strip-debug --no-man-pages --no-header-files --compress=2 --output $RuntimeOut
 if ($LASTEXITCODE -ne 0) { throw "jlink custom runtime creation failed." }
 

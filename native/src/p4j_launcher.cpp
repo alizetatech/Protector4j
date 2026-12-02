@@ -215,9 +215,13 @@ int main(int argc, char** argv) {
     std::string optClassPath = P4J_OBF("-Djava.class.path=") + fs::absolute(sdkJarPath).string();
     std::string optArchiveProp = P4J_OBF("-Dp4j.archive.path=") + absArchive;
     std::string optDisableAttach = P4J_OBF("-XX:+DisableAttachMechanism");
+    std::string optAddExports = P4J_OBF("--add-exports=java.base/sun.net.www.protocol.jar=ALL-UNNAMED");
+    std::string optAddOpens = P4J_OBF("--add-opens=java.base/java.net=ALL-UNNAMED");
 
     std::vector<std::string> allOpts;
     allOpts.push_back(optDisableAttach);
+    allOpts.push_back(optAddExports);
+    allOpts.push_back(optAddOpens);
     allOpts.push_back(optClassPath);
     allOpts.push_back(optArchiveProp);
     allOpts.push_back(optAgent);

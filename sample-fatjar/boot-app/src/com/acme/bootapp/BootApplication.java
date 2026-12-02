@@ -47,6 +47,66 @@ public class BootApplication {
             throw new AssertionError("Expected 2 AutoConfiguration.imports across nested JARs, got: " + discoveredConfigs);
         }
 
+        // 2b. Verify Spring Boot SimpleMetadataReader / ASM ClassPathResource behavior on .class resources:
+        //     both nested BOOT-INF/lib/*.jar classes and hollowed BOOT-INF/classes/* skeletons must resolve.
+        URL libClsUrl = cl.getResource("org/example/payment/PaymentGatewayPlugin.class");
+        if (libClsUrl == null) {
+            throw new AssertionError("Missing .class resource URL for nested BOOT-INF/lib class!");
+        }
+        try (InputStream libClsIn = libClsUrl.openStream();
+             InputStream appSkelIn = cl.getResourceAsStream("com/acme/bootapp/BootApplication.class")) {
+            byte[] libBytes = libClsIn.readAllBytes();
+            byte[] appBytes = appSkelIn != null ? appSkelIn.readAllBytes() : new byte[0];
+            if (libBytes.length < 10 || libBytes[0] != (byte) 0xCA || libBytes[1] != (byte) 0xFE) {
+                throw new AssertionError("Invalid .class stream from BOOT-INF/lib!");
+            }
+            if (appBytes.length < 10 || appBytes[0] != (byte) 0xCA || appBytes[1] != (byte) 0xFE) {
+                throw new AssertionError("Invalid hollowed .class skeleton stream from BOOT-INF/classes!");
+            }
+        }
+
+        // 2c. Verify Spring Boot @ComponentScan / @EnableJpaRepositories package directory scanning:
+        //     getResources("com/acme/bootapp") must return a jar: URL whose JarFile lists BootApplication.class
+        Enumeration<URL> pkgUrls = cl.getResources("com/acme/bootapp");
+        if (!pkgUrls.hasMoreElements()) {
+            throw new AssertionError("Package directory URL missing for @ComponentScan!");
+        }
+        URL pkgUrl = pkgUrls.nextElement();
+        if (!"jar".equals(pkgUrl.getProtocol())) {
+            throw new AssertionError("Expected jar: protocol for package scan, got: " + pkgUrl);
+        }
+        // Simulate Spring UrlResource.createRelative() reconstructing URL from String without handler
+        URL reconstructedEntryUrl = new URL("jar:file:/p4j-vault/metadata.jar!/com/acme/bootapp/BootApplication.class");
+        java.net.URLConnection recCon = reconstructedEntryUrl.openConnection();
+        if (recCon.getContentLengthLong() <= 0) {
+            throw new AssertionError("Spring AbstractFileResolvingResource.isReadable() requires contentLengthLong > 0!");
+        }
+        try (InputStream recIn = recCon.getInputStream()) {
+            byte[] recBytes = recIn.readAllBytes();
+            if (recBytes.length < 10 || recBytes[0] != (byte) 0xCA) {
+                throw new AssertionError("Failed reading reconstructed virtual JAR URL!");
+            }
+        }
+        java.net.JarURLConnection jarCon = (java.net.JarURLConnection) pkgUrl.openConnection();
+        java.util.jar.JarFile vJar = jarCon.getJarFile();
+        boolean foundBootAppInScan = false;
+        Enumeration<java.util.jar.JarEntry> jarEntries = vJar.entries();
+        while (jarEntries.hasMoreElements()) {
+            String eName = jarEntries.nextElement().getName();
+            if ("com/acme/bootapp/BootApplication.class".equals(eName)) {
+                foundBootAppInScan = true;
+                try (InputStream is = vJar.getInputStream(vJar.getJarEntry(eName))) {
+                    byte[] scannedBytes = is.readAllBytes();
+                    if (scannedBytes.length < 10 || scannedBytes[0] != (byte) 0xCA) {
+                        throw new AssertionError("Invalid scanned class skeleton!");
+                    }
+                }
+            }
+        }
+        if (!foundBootAppInScan) {
+            throw new AssertionError("BootApplication.class not discovered during package scan!");
+        }
+
         // 3. Instantiate classes from nested BOOT-INF/lib/*.jar + execute auto-hollowed business service
         PaymentGatewayPlugin payment = (PaymentGatewayPlugin)
                 cl.loadClass("org.example.payment.PaymentGatewayPlugin").getDeclaredConstructor().newInstance();

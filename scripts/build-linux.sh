@@ -30,7 +30,7 @@ mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
 echo "==> [2/7] Building Stripped Linux Custom Runtime Image via jlink (dist-linux/runtime)..."
 RUNTIME_OUT="$DIST_DIR/runtime"
-JLINK_MODULES="java.base,java.desktop,java.smartcardio,java.logging,java.sql,java.xml,java.naming,java.management,java.management.rmi,java.rmi,java.net.http,java.prefs,java.datatransfer,java.scripting,java.security.jgss,java.security.sasl,java.transaction.xa,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.charsets,jdk.localedata,jdk.httpserver,jdk.management,jdk.naming.dns,jdk.security.auth"
+JLINK_MODULES="java.base,java.desktop,java.instrument,java.compiler,java.smartcardio,java.logging,java.sql,java.xml,java.naming,java.management,java.management.rmi,java.rmi,java.net.http,java.prefs,java.datatransfer,java.scripting,java.security.jgss,java.security.sasl,java.transaction.xa,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.charsets,jdk.localedata,jdk.httpserver,jdk.management,jdk.naming.dns,jdk.security.auth"
 "$JLINK" --add-modules "$JLINK_MODULES" --strip-debug --no-man-pages --no-header-files --compress=2 --output "$RUNTIME_OUT"
 
 BUNDLED_JVM_SO="$RUNTIME_OUT/lib/server/libjvm.so"

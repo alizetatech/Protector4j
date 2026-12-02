@@ -28,9 +28,8 @@ cp "$DIST_DIR/p4j-launcher" "$OUTPUT_DIR/"
 cp "$DIST_DIR/libp4j_core.so" "$OUTPUT_DIR/"
 cp "$DIST_DIR/p4j-sdk.jar" "$OUTPUT_DIR/"
 cp "$DIST_DIR/run.sh" "$OUTPUT_DIR/"
-if [ ! -d "$OUTPUT_DIR/runtime" ]; then
-  cp -r "$DIST_DIR/runtime" "$OUTPUT_DIR/runtime"
-fi
+rm -rf "$OUTPUT_DIR/runtime"
+cp -r "$DIST_DIR/runtime" "$OUTPUT_DIR/runtime"
 chmod +x "$OUTPUT_DIR/run.sh" "$OUTPUT_DIR/p4j-launcher"
 
 PACK_ARGS=(
@@ -44,6 +43,6 @@ if [ -n "$MAIN_CLASS" ]; then
   PACK_ARGS+=(--main-class "$MAIN_CLASS")
 fi
 
-java "${PACK_ARGS[@]}"
+java -Xmx2g "${PACK_ARGS[@]}"
 echo "Protected Linux standalone distribution created at: $OUTPUT_DIR"
 echo "Run it via: $OUTPUT_DIR/run.sh"

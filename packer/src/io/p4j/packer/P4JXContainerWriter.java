@@ -113,137 +113,152 @@ public final class P4JXContainerWriter {
         outerDos.flush();
         byte[] outerHeaderBytes = outerHeaderOut.toByteArray();
 
-        // 2. Encrypt Blob Arena
-        ByteArrayOutputStream blobArena = new ByteArrayOutputStream(128 * 1024);
+        // 2. Stream-encrypt Blob Arena to a temp file to avoid multi-hundred-MB ByteArrayOutputStream heap spikes
+        Path tempArenaFile = Files.createTempFile("p4j_arena_", ".tmp");
+        long arenaBytesWritten = 0;
+        try {
+            record ClassEntry(String internalName, EncryptedSlice slice) {}
+            record MethodEntry(ClassHollower.ExtractedMethod meta, EncryptedSlice slice) {}
+            record ResourceEntry(String path, EncryptedSlice slice) {}
 
-        record ClassEntry(String internalName, EncryptedSlice slice) {}
-        record MethodEntry(ClassHollower.ExtractedMethod meta, EncryptedSlice slice) {}
-        record ResourceEntry(String path, EncryptedSlice slice) {}
+            List<ClassEntry> classEntries = new ArrayList<>(classes.size());
+            List<MethodEntry> methodEntries = new ArrayList<>();
+            List<ResourceEntry> resourceEntries = new ArrayList<>(resources.size());
+            int totalAutoWrapped = 0;
 
-        List<ClassEntry> classEntries = new ArrayList<>(classes.size());
-        List<MethodEntry> methodEntries = new ArrayList<>();
-        List<ResourceEntry> resourceEntries = new ArrayList<>(resources.size());
-        int totalAutoWrapped = 0;
+            try (OutputStream arenaOut = new java.io.BufferedOutputStream(Files.newOutputStream(tempArenaFile), 1024 * 1024)) {
+                for (int i = 0; i < classes.size(); i++) {
+                    ClassHollower.HollowResult cls = classes.get(i);
+                    totalAutoWrapped += cls.autoWrappedCount();
+                    byte[] aad = ("P4JX-CLS:" + cls.internalClassName()).getBytes(StandardCharsets.UTF_8);
+                    EncryptedSlice slice = appendEncryptedBlob(masterKey, cls.hollowClassBytes(), aad, arenaOut, arenaBytesWritten);
+                    arenaBytesWritten += slice.length();
+                    classEntries.add(new ClassEntry(cls.internalClassName(), slice));
 
-        for (ClassHollower.HollowResult cls : classes) {
-            totalAutoWrapped += cls.autoWrappedCount();
-            byte[] aad = ("P4JX-CLS:" + cls.internalClassName()).getBytes(StandardCharsets.UTF_8);
-            EncryptedSlice slice = appendEncryptedBlob(masterKey, cls.hollowClassBytes(), aad, blobArena);
-            classEntries.add(new ClassEntry(cls.internalClassName(), slice));
+                    for (ClassHollower.ExtractedMethod m : cls.extractedMethods()) {
+                        String mAadStr = "P4JX-MTD:" + m.ownerInternalName() + "#" + m.methodName() + m.methodDesc();
+                        byte[] mAad = mAadStr.getBytes(StandardCharsets.UTF_8);
+                        EncryptedSlice mSlice = appendEncryptedBlob(masterKey, m.originalCodeAttributeBody(), mAad, arenaOut, arenaBytesWritten);
+                        arenaBytesWritten += mSlice.length();
+                        methodEntries.add(new MethodEntry(m, mSlice));
+                    }
+                    classes.set(i, null); // Release plaintext class bytes for GC immediately
+                }
 
-            for (ClassHollower.ExtractedMethod m : cls.extractedMethods()) {
-                String mAadStr = "P4JX-MTD:" + m.ownerInternalName() + "#" + m.methodName() + m.methodDesc();
-                byte[] mAad = mAadStr.getBytes(StandardCharsets.UTF_8);
-                EncryptedSlice mSlice = appendEncryptedBlob(masterKey, m.originalCodeAttributeBody(), mAad, blobArena);
-                methodEntries.add(new MethodEntry(m, mSlice));
+                for (int i = 0; i < resources.size(); i++) {
+                    RawResource res = resources.get(i);
+                    byte[] aad = ("P4JX-RES:" + res.path()).getBytes(StandardCharsets.UTF_8);
+                    EncryptedSlice slice = appendEncryptedBlob(masterKey, res.data(), aad, arenaOut, arenaBytesWritten);
+                    arenaBytesWritten += slice.length();
+                    resourceEntries.add(new ResourceEntry(res.path(), slice));
+                    resources.set(i, null); // Release plaintext resource bytes for GC immediately
+                }
             }
-        }
 
-        for (RawResource res : resources) {
-            byte[] aad = ("P4JX-RES:" + res.path()).getBytes(StandardCharsets.UTF_8);
-            EncryptedSlice slice = appendEncryptedBlob(masterKey, res.data(), aad, blobArena);
-            resourceEntries.add(new ResourceEntry(res.path(), slice));
-        }
+            // 3. Serialize & Encrypt Directory Index (including optional pinned jvm.dll SHA-256)
+            ByteArrayOutputStream indexPlainOut = new ByteArrayOutputStream(32 * 1024);
+            DataOutputStream idxDos = new DataOutputStream(indexPlainOut);
 
-        // 3. Serialize & Encrypt Directory Index (including optional pinned jvm.dll SHA-256)
-        ByteArrayOutputStream indexPlainOut = new ByteArrayOutputStream(32 * 1024);
-        DataOutputStream idxDos = new DataOutputStream(indexPlainOut);
+            writeUtf8(idxDos, mainClass);
 
-        writeUtf8(idxDos, mainClass);
-
-        if (pinnedJvmHash != null) {
-            idxDos.writeByte(1);
-            idxDos.write(pinnedJvmHash);
-        } else {
-            idxDos.writeByte(0);
-        }
-
-        idxDos.writeInt(classEntries.size());
-        for (ClassEntry ce : classEntries) {
-            writeUtf8(idxDos, ce.internalName());
-            idxDos.write(ce.slice().iv());
-            idxDos.write(ce.slice().tag());
-            idxDos.writeLong(ce.slice().offset());
-            idxDos.writeInt(ce.slice().length());
-        }
-
-        idxDos.writeInt(methodEntries.size());
-        for (MethodEntry me : methodEntries) {
-            writeUtf8(idxDos, me.meta().ownerInternalName());
-            writeUtf8(idxDos, me.meta().methodName());
-            writeUtf8(idxDos, me.meta().methodDesc());
-            idxDos.writeInt(me.meta().hollowAttrLenOffset());
-            idxDos.write(me.slice().iv());
-            idxDos.write(me.slice().tag());
-            idxDos.writeLong(me.slice().offset());
-            idxDos.writeInt(me.slice().length());
-        }
-
-        idxDos.writeInt(resourceEntries.size());
-        for (ResourceEntry re : resourceEntries) {
-            writeUtf8(idxDos, re.path());
-            idxDos.write(re.slice().iv());
-            idxDos.write(re.slice().tag());
-            idxDos.writeLong(re.slice().offset());
-            idxDos.writeInt(re.slice().length());
-        }
-        idxDos.flush();
-
-        byte[] indexPlainBytes = indexPlainOut.toByteArray();
-        byte[] indexIv = new byte[GCM_IV_LEN];
-        rng.nextBytes(indexIv);
-        Cipher indexCipher = Cipher.getInstance("AES/GCM/NoPadding");
-        indexCipher.init(Cipher.ENCRYPT_MODE, masterKey, new GCMParameterSpec(128, indexIv));
-        indexCipher.updateAAD(outerHeaderBytes);
-        byte[] indexEncryptedWithTag = indexCipher.doFinal(indexPlainBytes);
-
-        int indexCipherLen = indexPlainBytes.length;
-        byte[] indexCiphertext = Arrays.copyOfRange(indexEncryptedWithTag, 0, indexCipherLen);
-        byte[] indexTag = Arrays.copyOfRange(indexEncryptedWithTag, indexCipherLen, indexCipherLen + GCM_TAG_LEN);
-
-        // 4. Write sealed .p4jx
-        if (outputP4jx.getParent() != null) {
-            Files.createDirectories(outputP4jx.getParent());
-        }
-        try (OutputStream fileOut = Files.newOutputStream(outputP4jx);
-             DataOutputStream fileDos = new DataOutputStream(fileOut)) {
-            fileDos.write(outerHeaderBytes);
-            fileDos.write(indexIv);
-            fileDos.write(indexTag);
-            fileDos.writeInt(indexCipherLen);
-            fileDos.write(indexCiphertext);
-            blobArena.writeTo(fileDos);
-            fileDos.flush();
-        }
-
-        // 5. Optionally write external .p4jk if not using embedded native white-box key
-        if (optionalOutputKeyFile != null) {
-            if (optionalOutputKeyFile.getParent() != null) {
-                Files.createDirectories(optionalOutputKeyFile.getParent());
+            if (pinnedJvmHash != null) {
+                idxDos.writeByte(1);
+                idxDos.write(pinnedJvmHash);
+            } else {
+                idxDos.writeByte(0);
             }
-            try (OutputStream keyOut = Files.newOutputStream(optionalOutputKeyFile)) {
-                keyOut.write(new byte[]{'P', '4', 'J', 'K'});
-                keyOut.write(shareB);
-            }
-        }
-        Arrays.fill(shareB, (byte) 0);
 
-        return new PackSummary(
-                classEntries.size(),
-                methodEntries.size(),
-                totalAutoWrapped,
-                resourceEntries.size(),
-                Files.size(outputP4jx),
-                jvmHashHex
-        );
+            idxDos.writeInt(classEntries.size());
+            for (ClassEntry ce : classEntries) {
+                writeUtf8(idxDos, ce.internalName());
+                idxDos.write(ce.slice().iv());
+                idxDos.write(ce.slice().tag());
+                idxDos.writeLong(ce.slice().offset());
+                idxDos.writeInt(ce.slice().length());
+            }
+
+            idxDos.writeInt(methodEntries.size());
+            for (MethodEntry me : methodEntries) {
+                writeUtf8(idxDos, me.meta().ownerInternalName());
+                writeUtf8(idxDos, me.meta().methodName());
+                writeUtf8(idxDos, me.meta().methodDesc());
+                idxDos.writeInt(me.meta().hollowAttrLenOffset());
+                idxDos.write(me.slice().iv());
+                idxDos.write(me.slice().tag());
+                idxDos.writeLong(me.slice().offset());
+                idxDos.writeInt(me.slice().length());
+            }
+
+            idxDos.writeInt(resourceEntries.size());
+            for (ResourceEntry re : resourceEntries) {
+                writeUtf8(idxDos, re.path());
+                idxDos.write(re.slice().iv());
+                idxDos.write(re.slice().tag());
+                idxDos.writeLong(re.slice().offset());
+                idxDos.writeInt(re.slice().length());
+            }
+            idxDos.flush();
+
+            byte[] indexPlainBytes = indexPlainOut.toByteArray();
+            byte[] indexIv = new byte[GCM_IV_LEN];
+            rng.nextBytes(indexIv);
+            Cipher indexCipher = Cipher.getInstance("AES/GCM/NoPadding");
+            indexCipher.init(Cipher.ENCRYPT_MODE, masterKey, new GCMParameterSpec(128, indexIv));
+            indexCipher.updateAAD(outerHeaderBytes);
+            byte[] indexEncryptedWithTag = indexCipher.doFinal(indexPlainBytes);
+
+            int indexCipherLen = indexPlainBytes.length;
+            byte[] indexCiphertext = Arrays.copyOfRange(indexEncryptedWithTag, 0, indexCipherLen);
+            byte[] indexTag = Arrays.copyOfRange(indexEncryptedWithTag, indexCipherLen, indexCipherLen + GCM_TAG_LEN);
+
+            // 4. Write sealed .p4jx
+            if (outputP4jx.getParent() != null) {
+                Files.createDirectories(outputP4jx.getParent());
+            }
+            try (OutputStream fileOut = new java.io.BufferedOutputStream(Files.newOutputStream(outputP4jx), 1024 * 1024);
+                 DataOutputStream fileDos = new DataOutputStream(fileOut)) {
+                fileDos.write(outerHeaderBytes);
+                fileDos.write(indexIv);
+                fileDos.write(indexTag);
+                fileDos.writeInt(indexCipherLen);
+                fileDos.write(indexCiphertext);
+                fileDos.flush();
+                Files.copy(tempArenaFile, fileOut);
+                fileOut.flush();
+            }
+
+            // 5. Optionally write external .p4jk if not using embedded native white-box key
+            if (optionalOutputKeyFile != null) {
+                if (optionalOutputKeyFile.getParent() != null) {
+                    Files.createDirectories(optionalOutputKeyFile.getParent());
+                }
+                try (OutputStream keyOut = Files.newOutputStream(optionalOutputKeyFile)) {
+                    keyOut.write(new byte[]{'P', '4', 'J', 'K'});
+                    keyOut.write(shareB);
+                }
+            }
+            Arrays.fill(shareB, (byte) 0);
+
+            return new PackSummary(
+                    classEntries.size(),
+                    methodEntries.size(),
+                    totalAutoWrapped,
+                    resourceEntries.size(),
+                    Files.size(outputP4jx),
+                    jvmHashHex
+            );
+        } finally {
+            Files.deleteIfExists(tempArenaFile);
+        }
     }
 
     private EncryptedSlice appendEncryptedBlob(
             SecretKey key,
             byte[] plaintext,
             byte[] aad,
-            ByteArrayOutputStream arena
-    ) throws GeneralSecurityException {
+            OutputStream arenaOut,
+            long currentOffset
+    ) throws GeneralSecurityException, IOException {
         byte[] iv = new byte[GCM_IV_LEN];
         rng.nextBytes(iv);
 
@@ -253,13 +268,10 @@ public final class P4JXContainerWriter {
         byte[] out = cipher.doFinal(plaintext);
 
         int cipherLen = plaintext.length;
-        byte[] ciphertext = Arrays.copyOfRange(out, 0, cipherLen);
+        arenaOut.write(out, 0, cipherLen);
         byte[] tag = Arrays.copyOfRange(out, cipherLen, cipherLen + GCM_TAG_LEN);
 
-        long offset = arena.size();
-        arena.write(ciphertext, 0, cipherLen);
-
-        return new EncryptedSlice(iv, tag, offset, cipherLen);
+        return new EncryptedSlice(iv, tag, currentOffset, cipherLen);
     }
 
     private static SecretKey deriveAesKey(char[] hexPassword, byte[] salt, int iterations)

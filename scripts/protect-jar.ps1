@@ -33,9 +33,11 @@ Copy-Item (Join-Path $DistDir "p4j-launcher.exe") $OutputDir -Force
 Copy-Item (Join-Path $DistDir "p4j_core.dll") $OutputDir -Force
 Copy-Item (Join-Path $DistDir "p4j-sdk.jar") $OutputDir -Force
 Copy-Item (Join-Path $DistDir "run.bat") $OutputDir -Force
-if (-not (Test-Path (Join-Path $OutputDir "runtime"))) {
-    Copy-Item (Join-Path $DistDir "runtime") (Join-Path $OutputDir "runtime") -Recurse -Force
+$TargetRuntime = Join-Path $OutputDir "runtime"
+if (Test-Path $TargetRuntime) {
+    Remove-Item $TargetRuntime -Recurse -Force
 }
+Copy-Item (Join-Path $DistDir "runtime") $TargetRuntime -Recurse -Force
 
 $PackArgs = @(
     "-jar", $PackerJar,
@@ -48,7 +50,7 @@ if ($MainClass -ne "") {
     $PackArgs += @("--main-class", $MainClass)
 }
 
-& $Java @PackArgs
+& $Java -Xmx2g @PackArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Failed packing $InputJar"
 }

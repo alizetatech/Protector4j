@@ -527,6 +527,76 @@ jbyteArray JNICALL jniMintClassToken(JNIEnv* env, jclass, jstring jInternalName)
     return arr;
 }
 
+jboolean JNICALL jniHasProtectedClass(JNIEnv* env, jclass, jstring jInternalName) {
+    std::string internalName = jstringToUtf8(env, jInternalName);
+    return g_vault.classByName.find(internalName) != g_vault.classByName.end() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL jniHasPackagePrefix(JNIEnv* env, jclass, jstring jPrefix) {
+    std::string prefix = jstringToUtf8(env, jPrefix);
+    while (!prefix.empty() && prefix.back() == '/') {
+        prefix.pop_back();
+    }
+    if (prefix.empty()) {
+        return g_vault.classes.empty() ? JNI_FALSE : JNI_TRUE;
+    }
+    std::string dirPrefix = prefix + "/";
+    for (const auto& rec : g_vault.classes) {
+        if (rec.internalName.rfind(dirPrefix, 0) == 0) {
+            return JNI_TRUE;
+        }
+    }
+    return JNI_FALSE;
+}
+
+jbyteArray JNICALL jniListAllClassPaths(JNIEnv* env, jclass) {
+    std::string joined;
+    joined.reserve(g_vault.classes.size() * 48);
+    for (const auto& rec : g_vault.classes) {
+        joined.append(rec.internalName);
+        joined.append(".class\n");
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(joined.size()));
+    if (arr && !joined.empty()) {
+        env->SetByteArrayRegion(
+            arr,
+            0,
+            static_cast<jsize>(joined.size()),
+            reinterpret_cast<const jbyte*>(joined.data())
+        );
+    }
+    return arr;
+}
+
+jbyteArray JNICALL jniReadClassSkeleton(JNIEnv* env, jclass, jstring jInternalName) {
+    std::string internalName = jstringToUtf8(env, jInternalName);
+    auto it = g_vault.classByName.find(internalName);
+    if (it == g_vault.classByName.end()) {
+        return nullptr;
+    }
+
+    try {
+        const p4j::ClassRecord& rec = g_vault.classes[it->second];
+        p4j::SecureBuffer skeleton;
+        decryptSliceFromArena(rec.slice, P4J_OBF("P4JX-CLS:") + rec.internalName, skeleton);
+
+        jbyteArray arr = env->NewByteArray(static_cast<jsize>(skeleton.size()));
+        if (arr && !skeleton.empty()) {
+            env->SetByteArrayRegion(
+                arr,
+                0,
+                static_cast<jsize>(skeleton.size()),
+                reinterpret_cast<const jbyte*>(skeleton.data())
+            );
+        }
+        skeleton.wipe();
+        return arr;
+    } catch (const std::exception& ex) {
+        throwJavaSecurityException(env, ex.what());
+        return nullptr;
+    }
+}
+
 jint JNICALL jniGetResourceCount(JNIEnv* env, jclass, jstring jPath) {
     std::string path = jstringToUtf8(env, jPath);
     if (!path.empty() && path[0] == '/') {
@@ -748,6 +818,14 @@ void JNICALL onVmInit(jvmtiEnv* /*jvmti_env*/, JNIEnv* jni_env, jthread /*thread
 
     std::string mMintName = P4J_OBF("nativeMintClassToken");
     std::string mMintSig  = P4J_OBF("(Ljava/lang/String;)[B");
+    std::string mHasName  = P4J_OBF("nativeHasProtectedClass");
+    std::string mHasSig   = P4J_OBF("(Ljava/lang/String;)Z");
+    std::string mPkgName  = P4J_OBF("nativeHasPackagePrefix");
+    std::string mPkgSig   = P4J_OBF("(Ljava/lang/String;)Z");
+    std::string mListName = P4J_OBF("nativeListAllClassPaths");
+    std::string mListSig  = P4J_OBF("()[B");
+    std::string mSkelName = P4J_OBF("nativeReadClassSkeleton");
+    std::string mSkelSig  = P4J_OBF("(Ljava/lang/String;)[B");
     std::string mCntName  = P4J_OBF("nativeGetResourceCount");
     std::string mCntSig   = P4J_OBF("(Ljava/lang/String;)I");
     std::string mResName  = P4J_OBF("nativeReadEncryptedResourceAt");
@@ -755,10 +833,14 @@ void JNICALL onVmInit(jvmtiEnv* /*jvmti_env*/, JNIEnv* jni_env, jthread /*thread
 
     JNINativeMethod loaderMethods[] = {
         {const_cast<char*>(mMintName.c_str()), const_cast<char*>(mMintSig.c_str()), reinterpret_cast<void*>(jniMintClassToken)},
-        {const_cast<char*>(mCntName.c_str()), const_cast<char*>(mCntSig.c_str()), reinterpret_cast<void*>(jniGetResourceCount)},
-        {const_cast<char*>(mResName.c_str()), const_cast<char*>(mResSig.c_str()), reinterpret_cast<void*>(jniReadEncryptedResourceAt)}
+        {const_cast<char*>(mHasName.c_str()),  const_cast<char*>(mHasSig.c_str()),  reinterpret_cast<void*>(jniHasProtectedClass)},
+        {const_cast<char*>(mPkgName.c_str()),  const_cast<char*>(mPkgSig.c_str()),  reinterpret_cast<void*>(jniHasPackagePrefix)},
+        {const_cast<char*>(mListName.c_str()), const_cast<char*>(mListSig.c_str()), reinterpret_cast<void*>(jniListAllClassPaths)},
+        {const_cast<char*>(mSkelName.c_str()), const_cast<char*>(mSkelSig.c_str()), reinterpret_cast<void*>(jniReadClassSkeleton)},
+        {const_cast<char*>(mCntName.c_str()),  const_cast<char*>(mCntSig.c_str()),  reinterpret_cast<void*>(jniGetResourceCount)},
+        {const_cast<char*>(mResName.c_str()),  const_cast<char*>(mResSig.c_str()),  reinterpret_cast<void*>(jniReadEncryptedResourceAt)}
     };
-    if (jni_env->RegisterNatives(loaderCls, loaderMethods, 3) != 0) {
+    if (jni_env->RegisterNatives(loaderCls, loaderMethods, 7) != 0) {
         p4j::abortProcess();
     }
 

@@ -139,6 +139,30 @@ public final class P4JPacker {
             throw new IllegalStateException("No Main-Class / Start-Class found in MANIFEST.MF and --main-class not specified.");
         }
 
+        // Auto-synthesize META-INF/spring.components if not already present so Spring Boot
+        // @ComponentScan, @EnableJpaRepositories, and @EntityScan resolve all beans directly
+        boolean hasSpringComponents = resources.stream()
+                .anyMatch(r -> "META-INF/spring.components".equals(r.path()));
+        int indexedSpringBeans = 0;
+        if (!hasSpringComponents) {
+            StringBuilder sb = new StringBuilder();
+            for (ClassHollower.HollowResult cls : classes) {
+                if (!cls.springStereotypes().isEmpty()) {
+                    sb.append(cls.internalClassName().replace('/', '.'))
+                      .append('=')
+                      .append(String.join(",", cls.springStereotypes()))
+                      .append('\n');
+                    indexedSpringBeans++;
+                }
+            }
+            if (indexedSpringBeans > 0) {
+                resources.add(new P4JXContainerWriter.RawResource(
+                        "META-INF/spring.components",
+                        sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                ));
+            }
+        }
+
         P4JXContainerWriter writer = new P4JXContainerWriter();
         P4JXContainerWriter.PackSummary summary = writer.writeContainer(
                 finalMainClass.trim(),
@@ -159,7 +183,8 @@ public final class P4JPacker {
         System.out.println("  Encrypted Classes  : " + summary.totalClasses());
         System.out.println("  Hollowed Methods   : " + summary.hollowedMethods()
                 + " (" + summary.autoWrappedMethods() + " auto-wrapped transparently)");
-        System.out.println("  Encrypted Assets   : " + summary.totalResources());
+        System.out.println("  Encrypted Assets   : " + summary.totalResources()
+                + (indexedSpringBeans > 0 ? " (auto-indexed " + indexedSpringBeans + " Spring beans)" : ""));
         System.out.println("  Key Storage Mode   : " + (embeddedShareB != null ? "EMBEDDED WHITE-BOX NATIVE" : "EXTERNAL .p4jk"));
         System.out.println("  Pinned JVM SHA-256 : " + summary.jvmSha256Hex());
     }
