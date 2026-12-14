@@ -1,79 +1,88 @@
-# Protector4J Architecture Prototype v2 (Hardened C++17 JVMTI/JNI + Auto-Hollowing + Spring Boot Fat JARs)
+# Protector4J Native Runtime
 
-Implementación completa inspirada en **Protector4J (VLINX)** con las tres ampliaciones avanzadas integradas:
-1. **Vaciado automático de métodos en Metaspace 100 % transparente** (sin tocar ni anotar el código fuente Java).
-2. **Soporte nativo para Fat JARs / Spring Boot (`BOOT-INF/classes` + `BOOT-INF/lib/*.jar` + `Start-Class`) y WARs**.
-3. **Endurecimiento nativo C++ contra ingeniería inversa** (pinning `SHA-256` de `jvm.dll` previo a `LoadLibraryW`, clave *white-box* dividida e incrustada en binario sin archivos `.p4jk` en disco, y ofuscación `constexpr` de cadenas en PE `.rdata`).
+> **Protector multiplataforma (Windows x64 y Linux x86_64) para aplicaciones Java, Swing y Spring Boot 3.x.**  
+> Cifrado autenticado `AES-256-GCM`, carga nativa en C++17 (`JNI` / `JVMTI`), vaciado dinámico de métodos en **Metaspace**, pinning criptográfico `SHA-256` de la JVM y defensas anti-debug / anti-volcado.
 
 ---
 
-## Arquitectura v2
+## Arquitectura General
 
 ```mermaid
 flowchart TD
-    subgraph Packer["Empaquetador Automático v2 (P4JPacker - Java 17)"]
-        InJar["JAR Estándar / Spring Boot Fat JAR / WAR"] --> Unpack["Extractor BOOT-INF/classes + BOOT-INF/lib/*.jar"]
-        Unpack --> AutoHollow["ClassHollower (Inyección automática de Wrappers + StackMapTable)"]
-        AutoHollow -->|"Cuerpos Code originales"| MethodVault["Bóveda de Métodos (AES-256-GCM individual)"]
-        AutoHollow -->|"Esqueletos con trampa (aconst_null; athrow)"| ClassVault["Bóveda de Clases (AES-256-GCM individual)"]
-        JvmBin["runtime/bin/server/jvm.dll"] -->|"Hash SHA-256"| Pinning["Pinning Criptográfico de JVM"]
-        MethodVault --> Container["Contenedor Sellado (.p4jx v2)"]
-        ClassVault --> Container
-        Pinning --> Container
+    subgraph Packer["Empaquetador (.p4jx v2 - Java 17)"]
+        JAR["JAR Estándar / Uber-JAR / Spring Boot Fat JAR"] --> Parser["ClassHollower + Indexador"]
+        Parser -->|"Extrae Code de métodos propios"| Vault["Bóveda de Métodos (AES-256-GCM)"]
+        Parser -->|"Deja trampa 2B (aconst_null; athrow)"| Skel["Esqueletos de Clase (AES-256-GCM)"]
+        Parser -->|"Sintetiza si aplica"| SpringIdx["META-INF/spring.components"]
+        JVM["jvm.dll / libjvm.so"] -->|"Hash SHA-256"| Pin["Pinning Criptográfico"]
+        Vault & Skel & SpringIdx & Pin --> P4JX["Contenedor Sellado app.p4jx"]
     end
 
-    subgraph Runtime["Runtime Nativo Endurecido (p4j-launcher.exe + p4j_core.dll)"]
-        Launcher["p4j-launcher.exe (Cadenas ofuscadas P4J_OBF)"] -->|"1. Verifica SHA-256(jvm.dll) ANTES de LoadLibraryW"| CheckJvm["Anti-Patching de JVM"]
-        CheckJvm -->|"2. Purga JAVA_TOOL_OPTIONS, bloquea -javaagent / JDWP"| Firewall["Firewall Pre-JVM + DisableAttachMechanism"]
-        Firewall -->|"3. Reconstruye ShareB desde 4 tablas White-Box"| Agent["p4j_core.dll (Windows CNG + VirtualLock)"]
-        Container --> Agent
-        Agent <-->|"4. enterAuto -> RedefineClasses -> Ejecución -> exitAuto (Re-mask)"| Metaspace["JVM Metaspace"]
+    subgraph Runtime["Runtime Nativo C++17 (Windows & Linux)"]
+        Launcher["p4j-launcher (.exe / ELF)"] -->|"1. Verifica SHA-256 de la JVM antes de cargar"| Anti["Anti-Debug + Firewall Pre-JVM"]
+        Anti -->|"2. Carga jlink runtime sin jmap/jcmd/jdwp"| Agent["p4j_core (.dll / .so) + CNG/OpenSSL"]
+        P4JX --> Agent
+        Agent <-->|"3. Token efímero P4JT -> ClassFileLoadHook"| Metaspace["JVM Metaspace"]
+        Metaspace <-->|"4. Descifrado bajo demanda -> RedefineClasses -> Re-mask (60 ms)"| Agent
     end
 ```
 
 ---
 
-## Capacidades Clave
+## Características Principales
 
-### 1. Vaciado Transparente en Metaspace sin Modificar Código Java
-* [ClassHollower.java](packer/src/io/p4j/packer/ClassHollower.java) analiza cualquier `.class` estándar (sin importar `io.p4j.*`) y divide automáticamente cada método de negocio `M(...)` en:
-  * **`M$p4j$<k>(...)` (`private synthetic`)**: En el esqueleto cargado en Metaspace solo contiene 2 bytes (`0x01 aconst_null`, `0xBF athrow`), sin `LineNumberTable`, `LocalVariableTable` ni `StackMapTable`. Su atributo `Code` real queda cifrado con `AES-256-GCM` en la bóveda nativa.
-  * **`M(...)` (Wrapper autogenerado)**: Llama a `P4JGuard.enterAuto`, invoca `M$p4j$<k>` dentro de un bloque `try/catch(any)` verificado con un frame `StackMapTable` (`same_locals_1_stack_item_frame_extended`) y garantiza `P4JGuard.exitAuto` tanto en retorno normal como si el método lanza una excepción.
-* Sigue soportando también el modo explícito con `@P4JProtected`.
-
-### 2. Soporte para Spring Boot Fat JARs y Múltiples Recursos en Memoria
-* [P4JPacker.java](packer/src/io/p4j/packer/P4JPacker.java) detecta automáticamente archivos Fat JAR (`Start-Class` en `MANIFEST.MF`, `BOOT-INF/classes/`, `BOOT-INF/lib/*.jar`) y archivos WAR (`WEB-INF/`):
-  * Aplica cifrado + vaciado automático de métodos a las clases propias (`BOOT-INF/classes/`).
-  * Extrae y cifra todas las librerías anidadas (`BOOT-INF/lib/*.jar`) eliminando firmas conflictivas (`META-INF/*.SF|*.RSA`) y entradas multi-release incompatibles.
-* [P4JClassLoader.java](sdk/src/io/p4j/runtime/P4JClassLoader.java) implementa un `URLStreamHandler` en memoria (`p4j://vault/...`) con soporte completo para `findResources(String)` (`Enumeration<URL>`), permitiendo descubrir múltiples `META-INF/spring.factories`, `AutoConfiguration.imports` y `META-INF/services/*` sin extraer nada a disco.
-
-### 3. Endurecimiento Nativo C++ contra Ingeniería Inversa
-* **Pinning `SHA-256` de `jvm.dll` (Doble Verificación)**:
-  1. [p4j_launcher.cpp](native/src/p4j_launcher.cpp) calcula el `SHA-256` de `jvm.dll` **antes de invocar `LoadLibraryW`**. Si un atacante parchea 1 solo bit de `jvm.dll` para enganchar `ClassFileParser` o `RedefineClasses`, el proceso aborta con código `93`.
-  2. [p4j_agent.cpp](native/src/p4j_agent.cpp) vuelve a verificar en `Agent_OnLoad` el módulo `jvm.dll` cargado en memoria contra el hash autenticado dentro de `.p4jx`.
-* **Clave White-Box Dividida en Binario (Cero archivos `.p4jk` en `dist/`)**:
-  * [build.ps1](scripts/build.ps1) genera en cada compilación 4 tablas aleatorias de 256 bits (`EMBED_S0..S3`) combinadas mediante rotación no lineal y adición modular (`rotl8(S0 ^ S1, 3) ^ (S2 + S3)`), reconstruidas en páginas bloqueadas (`VirtualLock`) dentro de `p4j_core.dll`.
-* **Ofuscación de Cadenas en Tiempo de Compilación (`P4J_OBF`)**:
-  * [p4j_obfuscate.h](native/include/p4j_obfuscate.h) cifra en `constexpr` todos los literales sensibles (`-javaagent`, `JAVA_TOOL_OPTIONS`, `-XX:+DisableAttachMechanism`, `P4JX-CLS:`, etc.), dejándolos invisibles ante `strings`, IDA Pro o Ghidra en la sección `.rdata`.
+| Capacidad | Implementación |
+| :--- | :--- |
+| **Contenedor cifrado `.p4jx` v2** | Cifrado AEAD **`AES-256-GCM`** por clase, por método y por recurso (IV CSPRNG de 96 bits + Tag de 128 bits + AAD vinculado), con índice de directorio también cifrado y empaquetado en *streaming* para JARs grandes (>250 MB). |
+| **Vaciado en Metaspace transparente** | [ClassHollower.java](packer/src/io/p4j/packer/ClassHollower.java) extrae el atributo `Code` de tus métodos propios hacia la bóveda cifrada, deja un *stub* trampa (`aconst_null; athrow`) en el Metaspace y genera un *wrapper* con `try/catch` + `StackMapTable`. También soporta anotación explícita `@P4JProtected`. |
+| **Soporte Spring Boot 3.x & Fat JARs** | Desempaquetado en memoria de `BOOT-INF/classes` y `BOOT-INF/lib/*.jar`, `URLStreamHandlerFactory` global con `JarURLConnection` virtual en memoria (sirviendo únicamente esqueletos vaciados), desactivación automática de `TomcatURLStreamHandlerFactory` y síntesis automática de `META-INF/spring.components` para `@ComponentScan`, `@EnableJpaRepositories` y `@Entity`. |
+| **Endurecimiento Nativo C++17** | Clave *white-box* dividida (`ShareA ^ ShareB` $\rightarrow$ `PBKDF2-HMAC-SHA256` 210.000 iter.) alojada en páginas bloqueadas (`VirtualLock` / `mlock`), ofuscación `constexpr` de cadenas (`P4J_OBF`) y verificación `SHA-256` de `jvm.dll` / `libjvm.so` previa a `LoadLibraryW` / `dlopen`. |
+| **Anti-Debug y Anti-Volcado** | `-XX:+DisableAttachMechanism`, bloqueo de `-javaagent`, `jdwp`, `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS`, `PEB->BeingDebugged` / `IsDebuggerPresent` (Windows), `prctl(PR_SET_DUMPABLE, 0)` + `TracerPid` (Linux) e imagen `jlink` sin `jmap`, `jcmd` ni `jdb`. |
 
 ---
 
-## Uso Rápido
+## Estructura del Repositorio
 
-### 1. Compilar todo el sistema y el paquete `dist/`
+* `sdk/` — `P4JClassLoader`, `P4JGuard` y `@P4JProtected`.
+* `packer/` — `P4JPacker`, `ClassHollower` y `P4JXContainerWriter`.
+* `native/` — Motor C++17 multiplataforma (`p4j_agent.cpp`, `p4j_launcher.cpp`, `p4j_crypto.cpp`, `p4j_antidebug.cpp`).
+* `sample-app/` — Aplicación Java de ejemplo (auto-hollowing sin anotaciones + `@P4JProtected`).
+* `sample-fatjar/` — Fixture estilo Spring Boot Fat JAR con librerías anidadas y escaneo de paquetes.
+* `scripts/` — Scripts de compilación, empaquetado y verificación para Windows (`.ps1`) y Linux (`.sh`).
+
+---
+
+## Inicio Rápido
+
+### Windows (JDK 17+ y Visual Studio C++ Build Tools)
 ```powershell
+# 1. Compilar SDK, Packer, motor nativo y ejecutar la suite de 9 pruebas
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
-```
-
-### 2. Ejecutar la suite completa de 9 pruebas (funcionales, Fat JAR y adversarias)
-```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1
+
+# 2. Proteger cualquier .jar o Fat JAR en una carpeta autónoma
+powershell -ExecutionPolicy Bypass -File .\scripts\protect-jar.ps1 `
+  -InputJar "C:\ruta\a\tu-app.jar" `
+  -OutputDir ".\salida-protegida"
+
+# 3. Ejecutar
+.\salida-protegida\run.bat
 ```
 
-### 3. Proteger cualquier `.jar` o Spring Boot Fat JAR tuyo en un solo comando
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\protect-jar.ps1 `
-  -InputJar "C:\ruta\a\tu-app-spring-boot.jar" `
-  -OutputDir "C:\ruta\a\salida-protegida"
+### Linux (Debian / Ubuntu / Kali — `default-jdk`, `g++`, `libssl-dev`, `python3`)
+```bash
+# 1. Compilar runtime nativo Linux (dist-linux/)
+bash ./scripts/build-linux.sh
+
+# 2. Proteger cualquier .jar o Spring Boot Fat JAR para Linux
+bash ./scripts/protect-jar-linux.sh /ruta/a/tu-app.jar ./salida-linux
+
+# 3. Ejecutar en cualquier servidor Linux x86_64 (sin necesidad de JDK instalado)
+./salida-linux/run.sh
 ```
-Esto generará una carpeta autónoma lista para distribuir con `p4j-launcher.exe`, `p4j_core.dll`, `app.p4jx`, `p4j-sdk.jar`, `runtime/` y `run.bat` (sin ningún `.jar` original ni archivo de clave externo).
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia **MIT**. Consulta el archivo [LICENSE](LICENSE) para más detalles.
